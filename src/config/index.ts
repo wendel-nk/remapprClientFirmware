@@ -22,6 +22,8 @@ export type {
     CanonHoldTapDef,
     CanonModMorph,
     CanonConditionalLayer,
+    CanonAutocorrectEntry,
+    ConfigAutocorrect,
     CanonActionBinding,
     CanonSemanticAction,
     CanonKscan,
@@ -46,6 +48,10 @@ export type {
     ConfigPins,
     ConfigDefaults,
     ConfigMeta,
+    ConfigNode,
+    ConfigClusterNode,
+    ConfigLinkProfile,
+    ConfigLinkProfileOverride,
     DiodeDirection,
     GpioSpec,
     LayerMode,
@@ -119,6 +125,25 @@ export {
     sameConditionalList,
     conditionalLayersPatch,
     conditionalError,
+    emptyAutocorrectEntry,
+    withDefaultAutocorrect,
+    autocorrectError,
+    ROLE_OPTIONS,
+    FORWARD_MODE_OPTIONS,
+    CLUSTER_UID_MAX_HEX,
+    CLUSTER_POSITION_MAX,
+    emptyClusterNode,
+    clusterError,
+    LINK_PROFILE_OPTIONS,
+    POWER_TIER_OPTIONS,
+    type LinkKnobField,
+    LINK_KNOB_FIELDS,
+    LINK_PROFILE_BASE,
+    emptyLinkProfile,
+    linkKnobValue,
+    linkKnobRange,
+    withLinkOverride,
+    linkProfileError,
 } from './editorFields'
 export {
     type DerivedMatrix,
@@ -134,6 +159,17 @@ export {
     type FirmwareReadiness,
     type ReadinessIssue,
 } from './completeness'
+export {
+    type AutocorrectEntry,
+    AUTOCORRECT_MAX_TYPO,
+    REPL_ALPHABET as AUTOCORRECT_REPL_ALPHABET,
+    TYPO_ALPHABET as AUTOCORRECT_TYPO_ALPHABET,
+    encodeAutocorrectDictionary,
+} from './compilers/remappr/autocorrect'
+export {
+    DEFAULT_AUTOCORRECT_ENTRIES,
+    defaultAutocorrectEntries,
+} from './autocorrectDictionary'
 export { normalizeAction, normalizeKeymap, parseKeymap } from './normalize'
 export {
     denormalizeAction,
@@ -157,6 +193,9 @@ export {
     resolveAllowedTargets,
     supportsLighting,
     supportsOutput,
+    supportsRuntimeLighting,
+    targetCovers,
+    targetLabel,
 } from './capabilities'
 
 export {

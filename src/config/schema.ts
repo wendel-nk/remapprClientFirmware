@@ -13,6 +13,11 @@ import { z } from 'zod'
 import { MODIFIERS, isKnownKeycode, isKnownKeyToken } from './keycodes'
 import { migrateToV1 } from './migrate'
 import { BUILTIN_TARGETS } from './types'
+import {
+    AUTOCORRECT_MAX_TYPO,
+    REPL_ALPHABET,
+    TYPO_ALPHABET,
+} from './compilers/remappr/autocorrect'
 
 /* ── leaf vocabularies ─────────────────────────────────────────────────── */
 
@@ -605,6 +610,44 @@ export const ActionBindingSchema = z
             'personality-output layer, additive to the layer bindings.',
     )
 
+/* ── autocorrect dictionary (§5.2-E, TBL_AUTOCORRECT) ──────────────────── */
+
+/**
+ * One {typo → correction} pair. The alphabets are the encoder's own (imported so
+ * the two cannot drift): the device tracks only characters it can recover from
+ * HID usages, and can only replace with what it can type. Typos match
+ * case-insensitively, so they are lowercased on the way to the trie.
+ */
+export const AutocorrectEntrySchema = z
+    .object({
+        typo: z
+            .string()
+            .min(1)
+            .max(AUTOCORRECT_MAX_TYPO)
+            .refine((s) => TYPO_ALPHABET.test(s.toLowerCase()), {
+                message: "typo may only contain a-z 0-9 ' -",
+            })
+            .describe('The misspelling, as typed (matched case-insensitively).'),
+        correction: z
+            .string()
+            .max(255)
+            .refine((s) => REPL_ALPHABET.test(s), {
+                message: "correction may only contain A-Z a-z 0-9 ' -",
+            })
+            .describe('What replaces the typo once it has been deleted.'),
+    })
+    .describe('A single autocorrect dictionary entry.')
+
+export const AutocorrectSchema = z
+    .object({
+        entries: z.array(AutocorrectEntrySchema),
+    })
+    .describe(
+        'On-device autocorrect dictionary (§5.2-E, TBL_AUTOCORRECT). An empty ' +
+            'entry list still emits the table — that is how a device is told to ' +
+            'drop a dictionary it already holds.',
+    )
+
 /* ── board hardware (kscan wiring + electrical transform) ──────────────── */
 
 /** A raw devicetree GPIO phandle+specifier, kept verbatim. */
@@ -671,6 +714,16 @@ export const Ws2812Schema = z
         chainLength: z.number().int().positive(),
         colorOrder: z.enum(['GRB', 'RGB', 'BGR', 'RGBW', 'GRBW']).optional(),
         spiMaxFrequency: z.number().int().positive().optional(),
+        // STM32-only raw wiring: ws2812-over-SPI needs GPDMA + the SPI node's own
+        // pinctrl (board/SoC-specific, can't be derived). Presence selects the
+        // STM32 emit path in the remappr-board compiler.
+        stm32: z
+            .object({
+                pinctrl: z.array(z.string()),
+                dmas: z.string().optional(),
+                deleteCs: z.boolean().optional(),
+            })
+            .optional(),
     })
     .describe(
         'WS2812 underglow strip on an SPI peripheral (drives zmk,underglow).',
@@ -859,12 +912,51 @@ export const MouseSchema = z
             'timeout, and an acceleration curve of [speedIn, multX100] points.',
     )
 
+// pattern-check: skip plain zod wire-DTO schema mirroring TBL_CLUSTER
+export const ClusterNodeSchema = z
+    .object({
+        uid: z
+            .string()
+            .regex(/^[0-9a-fA-F]*$/, 'uid must be hex')
+            .describe('Hardware UID, hex string (≤16 bytes / 32 hex chars).'),
+        positionBase: z.number().int().nonnegative(),
+        rows: z.number().int().nonnegative(),
+        cols: z.number().int().nonnegative(),
+        encoderBase: z.number().int().nonnegative().optional(),
+        pointerBase: z.number().int().nonnegative().optional(),
+    })
+    .describe("One cluster node's UID→address-base assignment (§N4c mode-A).")
+
+// pattern-check: skip plain zod wire-DTO schema mirroring TBL_LINK_PROFILE
+export const LinkProfileSchema = z
+    .object({
+        profile: z.enum(['balanced', 'gaming', 'powerSave']),
+        overrides: z
+            .array(
+                z.object({
+                    knob: z.number().int().min(0).max(7),
+                    value: z.number().int().nonnegative(),
+                }),
+            )
+            .optional(),
+    })
+    .describe(
+        'Node-bus link/latency profile (§8, N6, TBL_LINK_PROFILE): a base ' +
+            'profile plus per-knob overrides (USART baud, §6 election cadence, ' +
+            'power tier). Absent ⇒ the balanced default.',
+    )
+
+// pattern-check: skip adding well-known optional fields to an existing zod schema
 export const NodeSchema = z
     .looseObject({
         personality: z
             .enum(['keyboard', 'mouse', 'joystick', 'dongle'])
             .optional(),
         mouse: MouseSchema.optional(),
+        role: z.enum(['coordinator', 'follower']).optional(),
+        forwardMode: z.enum(['resolved', 'physical']).optional(),
+        cluster: z.array(ClusterNodeSchema).optional(),
+        linkProfile: LinkProfileSchema.optional(),
     })
     .describe(
         'Per-personality node configuration; a dongle has a limited surface, a ' +
@@ -968,6 +1060,7 @@ const BaseKeymapSchema = z.object({
     keyOverrides: z.array(KeyOverrideSchema).optional(),
     leaderSequences: z.array(LeaderSequenceSchema).optional(),
     actionBindings: z.array(ActionBindingSchema).optional(),
+    autocorrect: AutocorrectSchema.optional(),
     // Whole-node config sections (v2) — validated + preserved, consumed later.
     node: NodeSchema.optional(),
     firmware: FirmwareSettingsSchema.optional(),
@@ -1238,6 +1331,20 @@ export const KeymapSchema = BaseKeymapSchema.superRefine((km, ctx) => {
     ;(km.leaderSequences ?? []).forEach((ls, li) =>
         checkAction(ls.action, ['leaderSequences', li, 'action']),
     )
+    // Two entries for the same typo would collide in the trie, which the encoder
+    // throws on — a field-level error naming the row is far more useful.
+    const seenTypos = new Set<string>()
+    ;(km.autocorrect?.entries ?? []).forEach((e, ei) => {
+        const typo = e.typo.toLowerCase()
+        if (seenTypos.has(typo)) {
+            ctx.addIssue({
+                code: 'custom',
+                message: `duplicate autocorrect entry for typo "${typo}"`,
+                path: ['autocorrect', 'entries', ei, 'typo'],
+            })
+        }
+        seenTypos.add(typo)
+    })
 })
 
 /* ── types + helpers ───────────────────────────────────────────────────── */

@@ -461,8 +461,26 @@ export interface CanonWs2812 {
     chainLength: number
     /** Wire color order. Default "GRB". */
     colorOrder?: 'GRB' | 'RGB' | 'BGR' | 'RGBW' | 'GRBW'
-    /** SPI bit clock in Hz. Default 4_000_000. */
+    /** SPI bit clock in Hz. Default 4_000_000 (nRF); 5_000_000 for STM32. */
     spiMaxFrequency?: number
+    /** STM32-only wiring. WS2812-over-SPI on STM32 needs the SPI controller's
+     *  own pinctrl + GPDMA (a CPU/FIFO-fed transfer inserts inter-byte gaps that
+     *  latch as a WS2812 reset → dark). These are board/SoC-specific (exact GPDMA
+     *  request lines, pin AF nodes), so they are supplied raw rather than derived.
+     *  Presence of this field selects the STM32 emit path. */
+    stm32?: {
+        /** pinctrl-0 phandles for the SPI node, e.g.
+         *  ["&spi1_sck_pa5", "&spi1_miso_pa6", "&spi1_mosi_pa7"]. */
+        pinctrl: string[]
+        /** Optional raw `dmas` value (tx then rx), e.g.
+         *  "<&gpdma1 0 7 (STM32_DMA_PERIPH_TX | STM32_DMA_PRIORITY_HIGH)>, <&gpdma1 1 6 (STM32_DMA_PERIPH_RX | STM32_DMA_PRIORITY_HIGH)>".
+         *  Omit for the basic (CPU/FIFO) path; GPDMA is only needed for gapless
+         *  color-correct output on latch-sensitive strips. */
+        dmas?: string
+        /** Drop a pre-existing `cs-gpios` (e.g. the Arduino SPI bus defines one;
+         *  a WS2812 strip has no chip-select). */
+        deleteCs?: boolean
+    }
 }
 
 /** `zmk,ext-power-generic` control node — a GPIO that gates peripheral power. */
@@ -764,12 +782,82 @@ export interface ConfigMouse {
     accel?: Array<[number, number]>
 }
 
+// pattern-check: skip plain wire-DTO interface mirroring the TBL_CLUSTER layout
+/** One cluster node's address-space assignment, keyed by hardware UID (§N4c
+ *  mode-A, TBL_CLUSTER). Mirrors the firmware struct remappr_cluster_node. */
+export interface ConfigClusterNode {
+    /** Stable hardware UID as a hex string (≤16 bytes / 32 hex chars) — the map
+     *  key, since short-ids are assigned dynamically at join and are not stable. */
+    uid: string
+    /** Absolute cluster position of this node's local position 0. */
+    positionBase: number
+    /** This node's matrix dimensions within the cluster address space. */
+    rows: number
+    cols: number
+    /** Absolute encoder-index base (omit / 0 = none). */
+    encoderBase?: number
+    /** Absolute pointer-index base (omit / 0 = none). */
+    pointerBase?: number
+}
+
+// pattern-check: skip plain wire-DTO mirroring one TBL_LINK_PROFILE override record
+/** One per-knob override in a link profile (§8, N6, TBL_LINK_PROFILE): replaces
+ *  the base profile's value for `knob`. Mirrors struct
+ *  remappr_link_profile_override. `knob` is an enum remappr_link_profile_knob id
+ *  (0..7, see LinkProfileKnob / LINK_KNOB_FIELDS); `value` is range-checked at
+ *  COMMIT against the firmware constraint table (GET_LINK_LIMITS). */
+export interface ConfigLinkProfileOverride {
+    knob: number
+    value: number
+}
+
+// pattern-check: skip plain wire-DTO mirroring the TBL_LINK_PROFILE layout
+/** Node-bus link/latency profile (§8, N6, TBL_LINK_PROFILE): a base profile
+ *  selector plus optional per-knob overrides that resolve to the effective link
+ *  knobs (USART baud, §6 election cadence, power tier). Absent ⇒ the firmware
+ *  resolves the balanced default (bit-identical to today's build), so a plain
+ *  config stays byte-stable. */
+export interface ConfigLinkProfile {
+    /** Base profile the overrides layer onto (enum remappr_link_profile_id):
+     *  'balanced' (today's tuned default), 'gaming' (low-latency, wired-only), or
+     *  'powerSave' (slow cadences, battery-friendly). */
+    profile: 'balanced' | 'gaming' | 'powerSave'
+    /** Per-knob overrides onto the base profile; omit / empty for the base as-is. */
+    overrides?: ConfigLinkProfileOverride[]
+}
+
+/** One {typo → correction} pair of the on-device dictionary (§5.2-E). */
+export interface CanonAutocorrectEntry {
+    typo: string
+    correction: string
+}
+
+/** The dictionary as authored. An empty `entries` is meaningful: it emits an
+ *  empty TBL_AUTOCORRECT, which clears whatever the device already holds. */
+export interface ConfigAutocorrect {
+    entries: CanonAutocorrectEntry[]
+}
+
+// pattern-check: skip adding well-known optional fields to an existing wire-DTO
 /** Per-personality node configuration (v2). Open shape; `personality` and the
  *  `mouse` pointer block are well-known, the rest is preserved for later phases. */
 export interface ConfigNode {
     personality?: 'keyboard' | 'mouse' | 'joystick' | 'dongle'
     /** Pointer settings (§4b, TBL_MOUSE) — present on mouse / hybrid nodes. */
     mouse?: ConfigMouse
+    /** Node-bus role (§N4b, TBL_PERSONALITY byte 1): 'coordinator' = cluster main,
+     *  'follower' = forwards upstream. Absent leaves the firmware Kconfig default. */
+    role?: 'coordinator' | 'follower'
+    /** Cluster input-forward mode (§N4c, TBL_PERSONALITY byte 2): 'resolved'
+     *  (mode B, the default — forward resolved HID) or 'physical' (mode A — forward
+     *  raw matrix positions for the coordinator to resolve against a cluster keymap). */
+    forwardMode?: 'resolved' | 'physical'
+    /** Mode-A cluster address map (§N4c, TBL_CLUSTER) — the coordinator's UID→
+     *  address assignment for each cluster node. Present on a mode-A coordinator. */
+    cluster?: ConfigClusterNode[]
+    /** Node-bus link/latency profile (§8, N6, TBL_LINK_PROFILE) — base profile +
+     *  per-knob overrides for the USART baud / §6 election cadence / power tier. */
+    linkProfile?: ConfigLinkProfile
     [k: string]: unknown
 }
 
@@ -791,6 +879,8 @@ export interface ConfigKeymap {
     /** Position → semantic-action bindings (§F, TBL_ACTION_BINDING) — the
      *  personality-output layer, additive to the layer bindings. */
     actionBindings?: CanonActionBinding[]
+    /** On-device autocorrect dictionary (§5.2-E, TBL_AUTOCORRECT). */
+    autocorrect?: ConfigAutocorrect
     // Whole-node config sections (v2) — preserved verbatim, consumed later.
     node?: ConfigNode
     firmware?: Record<string, Record<string, unknown>>

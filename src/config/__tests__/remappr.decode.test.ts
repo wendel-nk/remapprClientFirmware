@@ -983,3 +983,225 @@ describe('remappr action bindings round-trip (TBL_ACTION_BINDING, §F)', () => {
         expect(decodeRemapprBlob(blob).config?.actionBindings).toHaveLength(6)
     })
 })
+
+describe('decodeRemapprBlob node role + forwardMode (§N4b/§N4c TBL_PERSONALITY)', () => {
+    // pattern-check: skip — decode/round-trip fixtures, no production logic
+    const nodeJson = (node: string): string => `{
+        "schemaVersion": 1, "kind": "remappr.keymap",
+        "meta": { "name": "N", "target": "zmk" }, ${kb(2)},
+        "layers": [{ "name": "base", "bindings": ["A", "B"] }],
+        "node": ${node}
+    }`
+
+    it('lowers a coordinator + physical (mode-A) node and decodes it back', () => {
+        const cfg = parseKeymap(
+            nodeJson('{ "role": "coordinator", "forwardMode": "physical" }'),
+        )
+        const { blob, diagnostics } = buildRemapprBlob(cfg, { configVersion: 1 })
+        expect(diagnostics.filter((d) => d.level === 'error')).toHaveLength(0)
+        const { code, config } = decodeRemapprBlob(blob)
+        expect(code).toBe(DecodeCode.OK)
+        expect(config?.node?.role).toBe('coordinator')
+        expect(config?.node?.forwardMode).toBe('physical')
+    })
+
+    it('decodes a follower role (VALID without COORD); mode-B is the default', () => {
+        const cfg = parseKeymap(nodeJson('{ "role": "follower" }'))
+        const { blob } = buildRemapprBlob(cfg, { configVersion: 1 })
+        const { config } = decodeRemapprBlob(blob)
+        expect(config?.node?.role).toBe('follower')
+        // resolved (mode B) is the default → not reconstructed.
+        expect(config?.node?.forwardMode).toBeUndefined()
+    })
+
+    it('emits no TBL_PERSONALITY for a default node (resolved, no role)', () => {
+        const cfg = parseKeymap(nodeJson('{ "forwardMode": "resolved" }'))
+        const { blob } = buildRemapprBlob(cfg, { configVersion: 1 })
+        const { code, config } = decodeRemapprBlob(blob)
+        expect(code).toBe(DecodeCode.OK)
+        expect(config?.node?.role).toBeUndefined()
+        expect(config?.node?.forwardMode).toBeUndefined()
+    })
+
+    it('keeps personality + role + fwd together and byte-stable', () => {
+        roundTrips(
+            nodeJson(
+                '{ "personality": "keyboard", "role": "coordinator", "forwardMode": "physical" }',
+            ),
+        )
+    })
+})
+
+describe('decodeRemapprBlob TBL_CLUSTER (id 21, §N4c mode-A)', () => {
+    // pattern-check: skip — decode/round-trip fixtures, no production logic
+    const clusterJson = (cluster: string): string => `{
+        "schemaVersion": 1, "kind": "remappr.keymap",
+        "meta": { "name": "C", "target": "zmk" }, ${kb(2)},
+        "layers": [{ "name": "base", "bindings": ["A", "B"] }],
+        "node": { "role": "coordinator", "forwardMode": "physical", "cluster": ${cluster} }
+    }`
+
+    it('lowers the coordinator UID→address map and decodes it back', () => {
+        const cfg = parseKeymap(
+            clusterJson(`[
+                { "uid": "0011223344", "positionBase": 0, "rows": 2, "cols": 3, "encoderBase": 1, "pointerBase": 4 },
+                { "uid": "aabbcc", "positionBase": 6, "rows": 1, "cols": 4 }
+            ]`),
+        )
+        const { blob, diagnostics } = buildRemapprBlob(cfg, { configVersion: 1 })
+        expect(diagnostics.filter((d) => d.level === 'error')).toHaveLength(0)
+        const { code, config } = decodeRemapprBlob(blob)
+        expect(code).toBe(DecodeCode.OK)
+        // A short uid keeps its byte length; a 0 encoder/pointer base is omitted.
+        expect(config?.node?.cluster).toEqual([
+            {
+                uid: '0011223344',
+                positionBase: 0,
+                rows: 2,
+                cols: 3,
+                encoderBase: 1,
+                pointerBase: 4,
+            },
+            { uid: 'aabbcc', positionBase: 6, rows: 1, cols: 4 },
+        ])
+    })
+
+    it('round-trips a cluster map byte-stably', () => {
+        roundTrips(
+            clusterJson(
+                `[{ "uid": "deadbeef", "positionBase": 8, "rows": 4, "cols": 5 }]`,
+            ),
+        )
+    })
+})
+
+describe('decodeRemapprBlob node linkProfile (§8 N6 TBL_LINK_PROFILE)', () => {
+    // pattern-check: skip — decode/round-trip fixtures, no production logic
+    const nodeJson = (node: string): string => `{
+        "schemaVersion": 1, "kind": "remappr.keymap",
+        "meta": { "name": "N", "target": "zmk" }, ${kb(2)},
+        "layers": [{ "name": "base", "bindings": ["A", "B"] }],
+        "node": ${node}
+    }`
+
+    it('lowers a gaming profile + overrides and decodes it back', () => {
+        const cfg = parseKeymap(
+            nodeJson(
+                '{ "linkProfile": { "profile": "gaming", "overrides": [{ "knob": 1, "value": 40 }, { "knob": 2, "value": 60 }] } }',
+            ),
+        )
+        const { blob, diagnostics } = buildRemapprBlob(cfg, { configVersion: 1 })
+        expect(diagnostics.filter((d) => d.level === 'error')).toHaveLength(0)
+        const { code, config } = decodeRemapprBlob(blob)
+        expect(code).toBe(DecodeCode.OK)
+        expect(config?.node?.linkProfile?.profile).toBe('gaming')
+        expect(config?.node?.linkProfile?.overrides).toEqual([
+            { knob: 1, value: 40 },
+            { knob: 2, value: 60 },
+        ])
+    })
+
+    it('emits no TBL_LINK_PROFILE for balanced with no overrides (default-equivalent)', () => {
+        const cfg = parseKeymap(
+            nodeJson('{ "linkProfile": { "profile": "balanced" } }'),
+        )
+        const { blob } = buildRemapprBlob(cfg, { configVersion: 1 })
+        const { code, config } = decodeRemapprBlob(blob)
+        expect(code).toBe(DecodeCode.OK)
+        // balanced + no overrides resolves identically to no table → not carried.
+        expect(config?.node?.linkProfile).toBeUndefined()
+    })
+
+    it('carries a balanced profile once it has an override', () => {
+        const cfg = parseKeymap(
+            nodeJson(
+                '{ "linkProfile": { "profile": "balanced", "overrides": [{ "knob": 0, "value": 500000 }] } }',
+            ),
+        )
+        const { blob } = buildRemapprBlob(cfg, { configVersion: 1 })
+        const { config } = decodeRemapprBlob(blob)
+        expect(config?.node?.linkProfile?.profile).toBe('balanced')
+        expect(config?.node?.linkProfile?.overrides).toEqual([
+            { knob: 0, value: 500000 },
+        ])
+    })
+
+    it('round-trips a link profile byte-stably', () => {
+        roundTrips(
+            nodeJson(
+                '{ "linkProfile": { "profile": "powerSave", "overrides": [{ "knob": 0, "value": 2000000 }, { "knob": 7, "value": 1 }] } }',
+            ),
+        )
+    })
+})
+
+describe('decodeRemapprBlob TBL_AUTOCORRECT (id 24, §5.2-E)', () => {
+    // pattern-check: skip — round-trip test data, no production logic
+    const withDict = (entries: string): string => `{
+        "schemaVersion": 1, "kind": "remappr.keymap",
+        "meta": { "name": "AC", "target": "zmk" }, ${kb(2)},
+        "layers": [{ "name": "base", "bindings": ["A", "B"] }],
+        "autocorrect": { "entries": [${entries}] }
+    }`
+
+    it('round-trips a dictionary through encode → decode → re-encode', () => {
+        roundTrips(
+            withDict(
+                '{ "typo": "teh", "correction": "the" },' +
+                    '{ "typo": "thsi", "correction": "this" },' +
+                    '{ "typo": "recieve", "correction": "receive" }',
+            ),
+        )
+    })
+
+    it('recovers the entries themselves, not just stable bytes', () => {
+        const cfg = parseKeymap(
+            withDict(
+                '{ "typo": "teh", "correction": "the" },' +
+                    '{ "typo": "hte", "correction": "the" },' +
+                    '{ "typo": "youre", "correction": "you\'re" }',
+            ),
+        )
+        const { blob } = buildRemapprBlob(cfg, { configVersion: 1 })
+        const decoded = decodeRemapprBlob(blob)
+
+        expect(decoded.code).toBe(DecodeCode.OK)
+        expect(
+            [...(decoded.config!.autocorrect?.entries ?? [])].sort((a, b) =>
+                a.typo.localeCompare(b.typo),
+            ),
+        ).toEqual([
+            { typo: 'hte', correction: 'the' },
+            { typo: 'teh', correction: 'the' },
+            { typo: 'youre', correction: "you're" },
+        ])
+    })
+
+    it('keeps an empty dictionary as a present, empty section', () => {
+        // An empty table is how a device is told to DROP its dictionary — losing
+        // the section on decode would silently turn a clear into "leave it".
+        const cfg = parseKeymap(withDict(''))
+        const { blob } = buildRemapprBlob(cfg, { configVersion: 1 })
+        const decoded = decodeRemapprBlob(blob)
+
+        expect(decoded.config!.autocorrect).toEqual({ entries: [] })
+        roundTrips(withDict(''))
+    })
+
+    it('reports a branch offset that points backwards instead of looping', () => {
+        // The branch's only child points at offset 0 — the branch node itself.
+        // The firmware validator rejects that for the same reason: it makes the
+        // trie cyclic, and a decoder that followed it would never terminate.
+        const bad = new BlobBuilder()
+            .layerTable(1, 2, 200, 5)
+            .behaviorTable([rec({ type: BehaviorType.Key, tap: 0x04 })])
+            .bindingTable([0, 0])
+            .autocorrectTable(Uint8Array.from([0x01, 0x68, 0x00, 0x00, 0x00]))
+            .finalize(1, 1, 1)
+        const decoded = decodeRemapprBlob(bad)
+
+        expect(
+            decoded.diagnostics.some((d) => /points backwards/.test(d.message)),
+        ).toBe(true)
+    })
+})
