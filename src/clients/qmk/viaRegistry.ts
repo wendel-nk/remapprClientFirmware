@@ -2,6 +2,8 @@
 //
 // Strategy: VIA-format defs are GPL-3.0 — we never bundle them. At runtime, on
 // keyboard connect, the renderer kicks off `findDef(vid, pid, onStatus)` which:
+//   0. For a board in KNOWN_V3_PATHS, fetches its one file straight away
+//      (about 0.1 s) and stops there if it names this board; otherwise:
 //   1. Hits the Trees API once per repo (cached 24h in localStorage) to list
 //      every v3/**/*.json blob.
 //   2. Narrows by a VID → vendor-folder hint table when possible (Keychron VID
@@ -28,12 +30,14 @@ interface Source {
     onlyVid?: number
 }
 
+const VIA_KEYBOARDS: Source = {
+    repo: 'the-via/keyboards',
+    branch: 'master',
+    keep: (p) => p.startsWith('v3/') && p.endsWith('.json'),
+}
+
 const SOURCES: Source[] = [
-    {
-        repo: 'the-via/keyboards',
-        branch: 'master',
-        keep: (p) => p.startsWith('v3/') && p.endsWith('.json'),
-    },
+    VIA_KEYBOARDS,
     {
         repo: 'Keychron/keyboards',
         branch: 'master',
@@ -67,6 +71,25 @@ const VID_VENDOR_HINTS: Record<number, string[]> = {
     0x3434: ['keychron'],
     0x445a: ['drop', 'massdrop'],
     0xfeed: ['1upkeyboards', 'feed'],
+}
+
+// Boards whose definition's place in the-via/keyboards is known, by
+// `vid:pid`: fetched straight away, skipping the repository listing (about
+// 2 MB) and the scan. A file that has moved, or names another board, falls
+// back to the scan. NovelKeys' VIA boards (Yiancar-Designs' VID):
+const KNOWN_V3_PATHS: Readonly<Record<string, string>> = {
+    '0x8968:0x4e4b': 'v3/yiancardesigns/nk65/nk65.json',
+    '0x8968:0x4e4c': 'v3/yiancardesigns/nk87/nk87.json',
+    '0x8968:0x4e4d': 'v3/yiancardesigns/nk1/nk1.json',
+    '0x8968:0x4e4e': 'v3/yiancardesigns/nk20/nk20.json',
+    '0x8968:0x4e4f': 'v3/yiancardesigns/nk65b/nk65b.json',
+    '0x8968:0x4e50': 'v3/yiancardesigns/nk87b/nk87b.json',
+    '0x8968:0x4e51': 'v3/yiancardesigns/nk_plus/nk_plus.json',
+    '0x8968:0x4e52': 'v3/yiancardesigns/nk_plus_solder/nk_plus_solder.json',
+    '0x8968:0x4e54': 'v3/yiancardesigns/nk_classic_tkl/nk_classic_tkl.json',
+    '0x8968:0x4e55':
+        'v3/yiancardesigns/nk_classic_tkl_iso/nk_classic_tkl_iso.json',
+    '0x8968:0x4e56': 'v3/yiancardesigns/nk65_gen2/nk65_gen2.json',
 }
 
 export type LookupStatus =
@@ -340,6 +363,41 @@ async function scanSource(
     return null
 }
 
+/** A board's definition from its known path (KNOWN_V3_PATHS), or null to
+ *  fall back to the scan. */
+async function fetchKnown(
+    vid: number,
+    pid: number,
+    onStatus: StatusCb,
+): Promise<unknown | null> {
+    const path = KNOWN_V3_PATHS[`${hexId(vid)}:${hexId(pid)}`]
+    if (!path) return null
+    const src = VIA_KEYBOARDS
+    const json = await fetchAndMatch(src, path, vid, pid)
+    if (!json) {
+        log.info(`known path ${path} didn't answer for this board; scanning`)
+        return null
+    }
+    const name = ((json as Record<string, unknown>).name as string) ?? 'Unknown'
+    onStatus({ phase: 'hit', repo: src.repo, branch: src.branch, path, name })
+    return json
+}
+
+function parseOrReport(
+    json: unknown,
+    onStatus: StatusCb,
+): ParsedKeyboardDef | null {
+    try {
+        return parseKeyboardDef(validateDef(json))
+    } catch (err) {
+        onStatus({
+            phase: 'error',
+            message: `parse failed: ${(err as Error).message}`,
+        })
+        return null
+    }
+}
+
 // pattern-check: skip — same iteration as before, replaces REPOS loop with SOURCES
 export async function findDef(
     vid: number,
@@ -348,20 +406,12 @@ export async function findDef(
     onStatus: StatusCb = () => undefined,
 ): Promise<ParsedKeyboardDef | null> {
     try {
+        const known = await fetchKnown(vid, pid, onStatus)
+        if (known) return parseOrReport(known, onStatus)
         for (const src of SOURCES) {
             if (src.onlyVid !== undefined && src.onlyVid !== vid) continue
             const json = await scanSource(src, vid, pid, productName, onStatus)
-            if (json) {
-                try {
-                    return parseKeyboardDef(validateDef(json))
-                } catch (err) {
-                    onStatus({
-                        phase: 'error',
-                        message: `parse failed: ${(err as Error).message}`,
-                    })
-                    return null
-                }
-            }
+            if (json) return parseOrReport(json, onStatus)
         }
         onStatus({ phase: 'miss' })
         return null

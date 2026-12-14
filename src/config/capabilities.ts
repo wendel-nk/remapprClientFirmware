@@ -18,11 +18,11 @@ export interface FirmwareCapabilities {
     label: string
     /** Lighting axes the firmware can drive. */
     lighting: LightingTarget[]
-    /** True when lighting is settable at RUNTIME over the firmware's own
+    /** True when lighting CAN be settable at RUNTIME over the firmware's own
      *  protocol. Distinct from {@link lighting}, which is what the COMPILER can
-     *  emit: ZMK drives underglow and backlight but exposes no runtime
-     *  RGB-settings protocol, so its lighting is compile-time only and the
-     *  editor's live RGB controls cannot work against it. */
+     *  emit. A target-level ceiling, not a per-device promise: a connected
+     *  keyboard shows live controls only when its service also exposes `rgb`
+     *  (older or lighting-less builds simply don't). */
     runtimeLighting: boolean
     /** Other firmware ids this target's output also serves, so the UI can show
      *  e.g. "QMK · covers VIA · Vial" without knowing the collapse itself. */
@@ -43,9 +43,11 @@ export interface FirmwareCapabilities {
 export const CAPABILITY_MATRIX: Record<Target, FirmwareCapabilities> = {
     zmk: {
         label: 'ZMK',
-        // Underglow/backlight are compile-time devicetree only — no runtime
-        // RGB-settings protocol exists, so live RGB controls can't drive ZMK.
-        runtimeLighting: false,
+        // ZMK Studio's lighting subsystem (zmk/rgb.ts) drives underglow live.
+        // Firmware built without it answers the capability probe with
+        // RPC_NOT_FOUND, so its service has no `rgb` and the controls stay
+        // hidden. Backlight is still compile-time only.
+        runtimeLighting: true,
         covers: [],
         lighting: ['underglow', 'backlight'], // no per_key matrix control
         output: {

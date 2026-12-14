@@ -23,6 +23,16 @@ import {
 import { QmkKeyboardService, readQmkLayerCount } from './service'
 import { cacheKey, loadCached } from './layoutSideload'
 import type { ParsedKeyboardDef } from '@firmware/kle/parser'
+import {
+    parseViaLighting,
+    VIA_RGB_MATRIX_SPEC,
+} from '@firmware/clients/via/lightingMenu'
+import {
+    createViaLightingController,
+    VIA_CUSTOM_VALUE_PROTOCOL,
+    type ViaLightingController,
+} from '@firmware/clients/via/viaLighting'
+import { probeViaMacros } from './viaMacros'
 
 const PROBE_DEADLINE_MS = 750
 
@@ -44,6 +54,7 @@ interface ProbedSession {
     client: HidClient
     deviceInfo: DeviceInfo
     layerCount: number
+    protocolVersion: number
 }
 
 const probedSessions = new WeakMap<Transport, ProbedSession>()
@@ -92,12 +103,35 @@ async function probeViaSession(
             pid: ids.pid,
         }
 
-        return { client, deviceInfo, layerCount }
+        return { client, deviceInfo, layerCount, protocolVersion }
     } catch (err) {
         await client.close().catch(() => undefined)
         if (err instanceof TransportError) return null
         return null
     }
+}
+
+/**
+ * Lighting for a plain VIA board: the cached definition's lighting menu when
+ * the keyboard answers it, else QMK's own RGB Matrix channel. The controller
+ * exists even when neither answers, so a definition found after connect (the
+ * online registry) can still attach lighting. Firmware older than the custom
+ * value protocol gets none: its lighting commands used other ids.
+ */
+async function probeViaLighting(
+    session: ProbedSession,
+    def: ParsedKeyboardDef | null,
+): Promise<ViaLightingController | undefined> {
+    if (session.protocolVersion < VIA_CUSTOM_VALUE_PROTOCOL) return undefined
+    const controller = createViaLightingController(session.client)
+    const fromDef = def ? parseViaLighting(def.raw.menus) : null
+    if (fromDef && (await controller.adopt(fromDef, PROBE_DEADLINE_MS))) {
+        return controller
+    }
+    if (fromDef !== VIA_RGB_MATRIX_SPEC) {
+        await controller.adopt(VIA_RGB_MATRIX_SPEC, PROBE_DEADLINE_MS)
+    }
+    return controller
 }
 
 export interface QmkAdapterOptions {
@@ -174,6 +208,12 @@ export function createQmkAdapter(
             )
 
             const def = resolveLayoutDefFromCache(session.deviceInfo)
+            const viaLighting = await probeViaLighting(session, def)
+            const viaMacros = await probeViaMacros(
+                session.client,
+                session.protocolVersion,
+                PROBE_DEADLINE_MS,
+            )
             return QmkKeyboardService.create({
                 deviceInfo: session.deviceInfo,
                 client: session.client,
@@ -181,6 +221,8 @@ export function createQmkAdapter(
                 cols,
                 layerCount: session.layerCount,
                 def: def ?? undefined,
+                viaLighting,
+                viaMacros: viaMacros ?? undefined,
             })
         },
     }

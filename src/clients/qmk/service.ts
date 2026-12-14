@@ -8,6 +8,7 @@ import type {
     Capabilities,
     KeyboardService,
     LayersApi,
+    MacroApi,
     RgbApi,
     WirelessApi,
 } from '@firmware/service'
@@ -26,7 +27,10 @@ import type {
 import { ProtocolError, UnsupportedError } from '@firmware/errors'
 import type { ParsedKeyboardDef } from '@firmware/kle/parser'
 import type { SideloadApi } from '@firmware/sideload'
+import { parseViaLighting } from '@firmware/clients/via/lightingMenu'
+import type { ViaLightingController } from '@firmware/clients/via/viaLighting'
 import { createQmkSideload } from './sideload'
+import { createViaMacroApi, type ViaMacroInfo } from './viaMacros'
 
 import {
     buildQmkKeyAction,
@@ -84,6 +88,12 @@ export interface QmkServiceConfig {
     capabilitiesOverride?: Partial<Capabilities>
     wireless?: WirelessApi
     rgb?: RgbApi
+    /** Plain-VIA lighting, built by the adapter. Its facade becomes `rgb` once
+     *  the keyboard answers a spec; a definition applied later (file or online
+     *  registry) can supply or refine it. Ignored when `rgb` is given. */
+    viaLighting?: ViaLightingController
+    /** Plain-VIA dynamic macros, as the adapter probed them. */
+    viaMacros?: ViaMacroInfo
     advanced?: AdvancedApi
     layerControl?: LayersApi
     /**
@@ -231,7 +241,10 @@ export class QmkKeyboardService implements KeyboardService {
     public readonly capabilities: Capabilities
     public readonly deviceInfo: DeviceInfo
     public readonly wireless?: WirelessApi
-    public readonly rgb?: RgbApi
+    /** Not readonly: on plain VIA a definition applied after connect can be
+     *  what reveals the board's lighting (see applyLayout). */
+    public rgb?: RgbApi
+    public readonly macros?: MacroApi
     public readonly advanced?: AdvancedApi
     public readonly layerControl?: LayersApi
     public readonly sideload: SideloadApi
@@ -268,10 +281,15 @@ export class QmkKeyboardService implements KeyboardService {
             ...QMK_CAPABILITIES_BASE,
             maxLayers: cfg.layerCount,
             layoutSideloadable: true,
+            ...(cfg.viaMacros && { macros: cfg.viaMacros }),
             ...(cfg.capabilitiesOverride ?? {}),
         }
         this.wireless = cfg.wireless
-        this.rgb = cfg.rgb
+        this.rgb =
+            cfg.rgb ?? (cfg.viaLighting?.spec ? cfg.viaLighting.api : undefined)
+        if (cfg.viaMacros) {
+            this.macros = createViaMacroApi(cfg.client, cfg.viaMacros)
+        }
         this.advanced = cfg.advanced
         this.layerControl = cfg.layerControl
         this.codec = cfg.codec ?? qmkCodec
@@ -480,6 +498,7 @@ export class QmkKeyboardService implements KeyboardService {
         this.rowColMap = def.rowColMap
         this.layout = layoutFromDef(def)
         this.layers = nextLayers
+        await this.adoptDefinitionLighting(def)
         for (const cb of this.notificationListeners) {
             try {
                 cb({ topic: 'layout-changed', payload: null })
@@ -487,6 +506,21 @@ export class QmkKeyboardService implements KeyboardService {
                 /* ignore */
             }
         }
+    }
+
+    /**
+     * A definition's lighting menu can name lighting the connect-time probe
+     * couldn't see (board-specific ids, like the original NK65's channel 0) or
+     * refine what it found. Adopted only when the keyboard answers it.
+     */
+    private async adoptDefinitionLighting(
+        def: ParsedKeyboardDef,
+    ): Promise<void> {
+        const via = this.cfg.viaLighting
+        if (!via || this.cfg.rgb) return
+        const spec = parseViaLighting(def.raw.menus)
+        if (!spec || spec === via.spec) return
+        if (await via.adopt(spec)) this.rgb = via.api
     }
 
     async commit(): Promise<void> {
